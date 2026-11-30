@@ -11,3 +11,5 @@ Thumbs.db
 # 备份与临时产物
 *.bak-*
 tmp/
+# 版本备份目录（data/backup_before_*）
+data/
