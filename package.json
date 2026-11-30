@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-skill-evolution-backtest",
-  "version": "2.2.26",
+  "version": "2.2.27",
   "icon": "./icon.svg",
   "private": true,
   "type": "module",

@@ -1098,12 +1098,28 @@ Do NOT flag stylistic nitpicks or require rubric anchor strings to appear verbat
 
 // Tolerant single-JSON-object extractor (mirrors extractChecksJson but for an
 // object). Braces inside JSON strings are ignored via the in-string state.
+//
+// v2.2.27 HARDENING (rubric "did not return a parseable {\"cases\":[...]}" fix).
+// The strict balanced-brace scan below is correct but brittle: a single model
+// glitch rejects the WHOLE rubric and burns all 3 retries. Three real-world
+// forms it could not absorb, now handled by the fallbacks in parseObjectCandidate:
+//   (a) an unescaped control char (literal newline / tab) inside a string —
+//       strict JSON.parse throws, nothing else gets scanned;
+//   (b) a TRUNCATED object (stream cut mid-JSON, upstream reported finish=stop) —
+//       depth never returns to 0 so the old loop returned null;
+//   (c) a valid object whose cases live under a different top-level key, or a
+//       bare top-level array — handled by findCasesArray in authorRubric.
+// The primary balanced-brace path is UNCHANGED, so already-working models are
+// unaffected; every fallback only runs when strict parsing failed.
 function extractJsonObject(text) {
   if (typeof text !== 'string' || !text.trim()) return null
   let s = text.trim()
   const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i)
   if (fence) s = fence[1].trim()
-  const start = s.indexOf('{')
+  // Accept a leading object OR array (a bare top-level cases array is valid).
+  let start = s.indexOf('{')
+  const arrStart = s.indexOf('[')
+  if (arrStart >= 0 && (start < 0 || arrStart < start)) start = arrStart
   if (start < 0) return null
   let depth = 0, inStr = false, esc = false
   for (let i = start; i < s.length; i++) {
@@ -1115,18 +1131,136 @@ function extractJsonObject(text) {
       continue
     }
     if (ch === '"') inStr = true
-    else if (ch === '{') depth++
-    else if (ch === '}') {
+    else if (ch === '{' || ch === '[') depth++
+    else if (ch === '}' || ch === ']') {
       depth--
       if (depth === 0) {
-        try {
-          const o = JSON.parse(s.slice(start, i + 1))
-          if (o && typeof o === 'object' && !Array.isArray(o)) return o
-        } catch { /* keep scanning */ }
+        const o = parseObjectCandidate(s.slice(start, i + 1))
+        if (o) return o
       }
     }
   }
+  // No balanced region parsed. The response was likely truncated mid-JSON
+  // (upstream may report finish=stop on a cut stream) — repair it.
+  const o = parseObjectCandidate(s.slice(start))
+  return o
+}
+
+// Parse one {...} / [...] candidate with layered fallbacks. Returns a parsed
+// JSON value (object or array) or null.
+function parseObjectCandidate(raw) {
+  // Layer 1: strict. This is the only path a well-behaved model needs.
+  try {
+    const o = JSON.parse(raw)
+    if (o && typeof o === 'object') return o
+  } catch { /* fall through to repairs */ }
+  // Layer 2: escape bare control chars inside string literals (newlines, tabs,
+  // CR) that strict JSON forbids. Walks the text so closing quotes are respected.
+  try {
+    const o = JSON.parse(escapeControlCharsInStrings(raw))
+    if (o && typeof o === 'object') return o
+  } catch { /* fall through to truncation repair */ }
+  // Layer 3: truncation repair. Handles a cut anywhere — mid-string, mid-object
+  // key, or mid-array-element (e.g. checks:[{...}, {incomplete). Greedily try the
+  // full text first, then progressively shorter prefixes, closing whatever is open.
+  const repaired = repairTruncatedJson(raw)
+  return repaired
+}
+
+// Escape literal \n \r \t that appear INSIDE a JSON string (between quotes) so
+// strict JSON.parse accepts them. Outside strings they are left untouched.
+function escapeControlCharsInStrings(text) {
+  let out = '', inStr = false, esc = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inStr) {
+      if (esc) { esc = false; out += ch; continue }
+      if (ch === '\\') { esc = true; out += ch; continue }
+      if (ch === '"') { inStr = false; out += ch; continue }
+      if (ch === '\n') { out += '\\n'; continue }
+      if (ch === '\r') { out += '\\r'; continue }
+      if (ch === '\t') { out += '\\t'; continue }
+      out += ch
+      continue
+    }
+    if (ch === '"') inStr = true
+    out += ch
+  }
+  return out
+}
+
+// Repair a JSON value that was cut off mid-stream by closing whatever is open
+// and dropping the incomplete trailing member. Greedy: tries the full text, then
+// progressively shorter prefixes, so a cut in a LATER element still lets the
+// EARLIER complete elements survive. Bounded so a huge bad payload can't spin.
+function repairTruncatedJson(text, maxAttempts = 64) {
+  const maxLen = Math.min(text.length, 20000)
+  for (let cut = maxLen; cut > 0; cut -= Math.max(1, Math.floor(maxLen / maxAttempts))) {
+    const prefix = text.slice(0, cut)
+    for (const candidate of [closeTruncatedJson(prefix), escapeControlCharsInStrings(closeTruncatedJson(prefix))]) {
+      try {
+        const o = JSON.parse(candidate)
+        if (o && typeof o === 'object') return o
+      } catch { /* shorten and retry */ }
+    }
+    // Once we have a complete top-level object member, shorter prefixes only
+    // lose data without adding validity — stop early.
+    if (topLevelObjectComplete(prefix)) break
+  }
   return null
+}
+
+// True when a top-level {...} has finished at least one full "key": value member.
+function topLevelObjectComplete(text) {
+  let depth = 0, inStr = false, esc = false, sawCompleteMember = false, lastColon = -1
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') { inStr = true; continue }
+    if (ch === '{') { depth++; continue }
+    if (ch === '}') {
+      depth--
+      if (depth === 0) return sawCompleteMember
+      continue
+    }
+    if (depth === 1 && ch === ':') lastColon = i
+    if (depth === 1 && ch === ',' && lastColon >= 0) { sawCompleteMember = true; lastColon = -1 }
+  }
+  return false
+}
+
+// Close a truncated JSON value so JSON.parse can finish it. Best-effort: a
+// repaired rubric only needs to survive normalizeArtifacts, not to be pretty.
+function closeTruncatedJson(text) {
+  const stack = []
+  let inStr = false, esc = false, lastMeaningful = ''
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') { inStr = true; continue }
+    if (ch === '{' || ch === '[') { stack.push(ch); lastMeaningful = ch; continue }
+    if (ch === '}' || ch === ']') { if (stack.length) stack.pop(); lastMeaningful = ch; continue }
+    if (ch === ':' || ch === ',') lastMeaningful = ch
+  }
+  let out = text
+  if (inStr) out += '"'
+  out = out.replace(/,\s*$/, '')
+  if (lastMeaningful === ':') out += '""'
+  while (stack.length) {
+    const open = stack.pop()
+    out += open === '{' ? '}' : ']'
+  }
+  return out
 }
 
 // Force a stable, fully-identified rubric in CODE (never trust raw LLM ids).
@@ -1257,10 +1391,33 @@ async function authorRubric(skill, suggestions, action, currentBody, model, repa
   const signal = jobCallSignal() // v2.2.7 honors job cancel
   const rubricText = await withLlmSlot('rubric', () => streamAssistantText(SVC.llm, model, { system: RUBRIC_SYSTEM, user, signal }))
   const obj = extractJsonObject(rubricText)
-  if (!obj || !Array.isArray(obj.cases)) {
-    throw new Error('LLM (rubric call) did not return a parseable {"cases":[...]} object')
+  const cases = findCasesArray(obj)
+  if (!cases) {
+    // v2.2.27: surface a snippet of what the model actually returned so a repeat
+    // of this failure is diagnosable from the panel instead of a bare message.
+    throw new Error(`LLM (rubric call) did not return a parseable {"cases":[...]} object — got: ${snippet(rubricText)}`)
   }
-  return normalizeArtifacts({ cases: obj.cases, draftContent: '' }).cases
+  return normalizeArtifacts({ cases, draftContent: '' }).cases
+}
+
+// v2.2.27: locate the rubric cases array tolerantly. Accepts the expected
+// {cases:[...]} shape, a cases array nested under one top-level key
+// ({"rubric":{"cases":[...]}}), or a bare top-level array. Returns the array or null.
+function findCasesArray(obj) {
+  if (Array.isArray(obj)) return obj
+  if (!obj || typeof obj !== 'object') return null
+  if (Array.isArray(obj.cases)) return obj.cases
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === 'object' && Array.isArray(v.cases)) return v.cases
+  }
+  return null
+}
+
+// v2.2.27: compact, single-line preview of a raw model response for error text.
+function snippet(text, max = 300) {
+  if (typeof text !== 'string') return String(text)
+  const oneLine = text.replace(/\s+/g, ' ').trim()
+  return oneLine.length > max ? `${oneLine.slice(0, max)}…` : (oneLine || '(empty)')
 }
 
 // DRAFT AUTHOR (v2.0.0). Writes ONLY the improved SKILL.md text. CRITICAL

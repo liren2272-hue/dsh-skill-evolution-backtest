@@ -293,6 +293,13 @@ Previously `maxConcurrency` (default 3) capped how many **skill workers** ran in
   ended (user-reported m07974/m07976). It now freezes to accumMs whenever
   dispatch.status is terminal, while an active chain still ticks live.
 
+### v2.2.27
+
+- 修「造标准总失败」：`authorRubric` 报 `LLM (rubric call) did not return a parseable {"cases":[...]} object`，同一条建议（如 file-card-delivery 的 mermaid 例外）每次进化都卡在这里烧完 3 次重试。根因是 `extractJsonObject` 对模型输出形态太脆：一次解析失败就整条 rubric 报废。
+- 解析端加三层容错（只动解析、不动造标准 prompt 与业务逻辑）：① 严格 `JSON.parse`（行为良好的模型唯一需要走的路）；② 字符串内裸换行/制表符/回车转义修复；③ 贪心截断修复——流被截（上游可能把截断报成 `finish=stop`）时从完整文本逐步缩短、逐层闭合尝试解析，覆盖「内层数组/对象中途截断」（外层括号是平的，旧逻辑救不到）。另用 `findCasesArray` 容忍顶层包键名（`{"rubric":{"cases":[...]}}`）与裸顶层数组。
+- 失败报错带上原文片段（`snippet`），同类失败可直接从面板看到模型实际吐了什么，不再是一句裸消息。
+- 版本号 2.2.26 → 2.2.27；验证：`node --check` 语法通过；解析层 10/10 单测通过（干净 JSON / 字符串内裸换行 / 中途截断 / 内层数组截断 / 顶层包键名 / 裸数组 / 无 cases / 空 / 围栏包散文），并用规范化 diff 证明 8 个辅助函数与上线代码逐字一致；`node selftest.mjs` → SELFTEST PASS。
+
 ### v2.2.26
 
 - 修「点全选按钮就进化」：用户反馈「全选进化 / 全选新建」一点就跑，期望只是勾选、进化仍由「进化所选」触发。两个按钮改为纯勾选（`selectByKind(kind)` 只调 `setSelected`），彻底移除对 `evolveWithMode` / `/evolve` 的调用；选中后按「进化所选」才会真正运行。
